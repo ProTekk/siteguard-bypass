@@ -1,0 +1,114 @@
+# Throwaway clean-egress differential testbed for Site Guard targets.
+#
+# Why: residential IPs get bot-checkpointed by platforms fast (Vercel fired its
+# Security Checkpoint at ~100 req / ~1 rps, ON TOP of Site Guard's own challenge),
+# and shared NAT means "another machine on my LAN" is not another identity.
+# GitHub Actions runners give a fresh-ish cloud egress per run.
+#
+# Setup:
+#   1. gh repo create <you>/<scratch> --private
+#   2. drop this file at .github/workflows/sgfuzz.yml (set TARGET below)
+#   3. git commit + push, then:  gh workflow run sgfuzz.yml -R <you>/<scratch>
+#   4. gh run view <id> -R <you>/<scratch> --log
+#      Parse with split('\t', 2) — GH log lines are "step<TAB>label<TAB>ts content"
+#      and your result rows contain tabs themselves.
+#
+# Notes learned the hard way (12/17/2026):
+#   - Keep runs under ~90 requests/IP or the platform checkpoint joins the party
+#     mid-run and poisons everything after it (only the first window is clean).
+#   - curl needs --http1.1 or malformed paths (bare %) kill the H2 stream and
+#     produce no output file (curl exit 56/92).
+#   - Paths must start with "/" — full-string percent-encoding produces
+#     "%2f..." which curl rejects as a bad URL (platforms always give host+/path).
+#   - Trip sensitivity FIRST, solve the PoW challenge, then fuzz carrying only
+#     sa_pass (never send sa_trip — it 403s everything).
+
+name: sgfuzz
+on: workflow_dispatch
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - run: |
+          B=${{ vars.TARGET }}   # or hardcode, e.g. https://target.example
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          echo "== phase A: trip sensitivity + solve PoW =="
+          for p in /.env /.git/config /internal/admin; do
+            curl -sS -m 15 -A "$UA" -o /dev/null -w "trip $p -> %{http_code}\n" "$B$p"
+          done
+          for attempt in 1 2 3 4; do
+            sleep 25
+            CODE=$(curl -sS -m 15 -A "$UA" -o /tmp/ch.html -w "%{http_code}" "$B/pricing")
+            echo "probe $attempt /pricing -> $CODE"
+            [ "$CODE" = "403" ] && break
+          done
+          python3 - <<'PY'
+          import re,hashlib,os
+          html=open('/tmp/ch.html').read()
+          m=re.search(r'const t="([^"]+)"',html)
+          if not m: print("NOT_CHALLENGED")
+          else:
+              tok=m.group(1)
+              for n in range(5_000_000):
+                  if hashlib.sha256(f"{tok}.{n}".encode()).hexdigest().startswith("000"): break
+              open('/tmp/ck','w').write(f"sa_pass={tok}.{n}")
+              print(f"SOLVED nonce={n}")
+          PY
+          echo "== phase B: differential fuzz =="
+          python3 - <<'PY'
+          import subprocess, re, time, os
+          B=os.environ.get("TARGET","https://target.example")
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          ck=open('/tmp/ck').read().strip() if os.path.exists('/tmp/ck') else ""
+          UNRES=re.compile(r'[A-Za-z0-9\-_.~]')
+          def encAll(s,k):
+              o=s
+              for _ in range(k):
+                  o=''.join(c if UNRES.match(c) else '%{:02x}'.format(ord(c)) for c in o)
+              return o
+          # TODO: seeds = your target's decoy paths (from its robots.txt lures / Live decoys list)
+          seeds=["/.env","/.git/config"]
+          plan=set()
+          def add(p):
+              if isinstance(p,str) and p and len(p)<9000 and '#' not in p and '?' not in p:
+                  plan.add(p if p.startswith('/') else '/'+p)
+          for s in seeds:
+              add(s)
+              for k in (1,2): add(encAll(s,k))
+              for i in range(len(s)):
+                  c=s[i]
+                  add(s[:i]+'%02x'%ord(c)+s[i+1:])
+                  if c.isalpha(): add(s[:i]+c.upper()+s[i+1:])
+                  if c=='/':
+                      add(s[:i]+'./'+s[i+1:]); add(s[:i]+'../'+s[i+1:]); add(s[:i]+'%2e/'+s[i+1:])
+              add(s+'/'); add(s+'.'); add(s+'%20'); add(s+';x=1'); add(s+'%00')
+              add('/./'+s.lstrip('/')); add('/x/../'+s.lstrip('/'))
+          def req(method,path):
+              open('/tmp/bd','w').close(); open('/tmp/hd','w').close()
+              cmd=["curl","-sS","--http1.1","-m","20","-A",UA,"-X",method,
+                   "-o","/tmp/bd","-D","/tmp/hd","-w","%{http_code}",B+path]
+              if ck: cmd+=["-b",ck]
+              try:
+                  pr=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
+                  code=pr.stdout.strip() or ("ERR"+str(pr.returncode))
+                  if pr.returncode!=0: code=f"ERR{pr.returncode}:{pr.stderr.strip()[:40]}"
+              except Exception as e: code="ERR:"+str(e)[:40]
+              hd=open('/tmp/hd',errors='replace').read(); bd=open('/tmp/bd',errors='replace').read()
+              sc=re.findall(r'(?im)^set-cookie:\s*([^\r\n;]+)',hd)
+              ct=re.search(r'(?im)^content-type:\s*([^\r\n]+)',hd)
+              loc=re.search(r'(?im)^location:\s*([^\r\n]+)',hd)
+              marks=[]
+              if 'Bacillus anthracis' in bd or 'END OF OUTPUT' in bd: marks.append('BOMB')
+              t=re.search(r'<title>([^<]{0,60})</title>',bd)
+              if t: marks.append('T='+t.group(1)[:40])
+              snip=re.sub(r'\s+',' ',bd[:70]).strip()
+              print("\t".join([method,path if len(path)<120 else path[:60]+'...('+str(len(path))+')',
+                    code,(ct.group(1) if ct else '')[:28],str(len(bd)),';'.join(sc)[:60],
+                    (loc.group(1) if loc else '')[:44],';'.join(marks),snip]),flush=True)
+          items=sorted(plan)
+          print(f"PLANNED {len(items)} GET",flush=True)
+          for p in items:
+              req("GET",p); time.sleep(0.25)
+          print("FUZZ_DONE",flush=True)
+          PY

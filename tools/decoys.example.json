@@ -1,0 +1,9 @@
+[
+  {"id": "env",    "path": "/.env",               "match": "exact"},
+  {"id": "gitcfg", "path": "/.git/config",        "match": "exact"},
+  {"id": "aws",    "path": "/.aws/credentials",   "match": "exact"},
+  {"id": "dumps",  "path": "/db-dumps",           "match": "exact"},
+  {"id": "dbg",    "path": "/api/v2/debug-vars/", "match": "prefix"},
+  {"id": "mcp",    "path": "/mcp-internal/",      "match": "prefix"},
+  {"id": "intapi", "path": "/internal/api/v2",    "match": "prefix"}
+]
