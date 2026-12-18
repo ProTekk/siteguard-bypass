@@ -90,6 +90,9 @@ Short version — full detail in [docs/PLAYBOOK.md](docs/PLAYBOOK.md):
 
 ## Deep dives
 
+- [docs/AUDITS.md](docs/AUDITS.md) — the whole Superagent suite audited: marketing
+  claims vs documented mechanics for Red Teaming, PR Scanning, Dependency
+  Validation, Image Validation, Script Guard, plus cross-suite patterns.
 - [docs/NORMALIZATION.md](docs/NORMALIZATION.md) — the two-parser architecture,
   spelling taxonomy, `checkApp` arbitration, near-miss taxonomy, method
   asymmetries.
